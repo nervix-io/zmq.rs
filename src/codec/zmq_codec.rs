@@ -2,7 +2,7 @@ use super::command::ZmqCommand;
 use super::error::CodecError;
 use super::greeting::ZmqGreeting;
 use super::Message;
-use crate::ZmqMessage;
+use crate::{SocketOptions, ZmqMessage};
 
 use asynchronous_codec::{Decoder, Encoder};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -32,6 +32,11 @@ pub struct ZmqCodec {
     // This allows to encapsulate its processing inside codec and not expose
     // internal details to higher levels
     buffered_message: Option<ZmqMessage>,
+    // The largest message a peer may send, as `SocketOptions::max_message_size` counts it. `None`
+    // leaves messages unlimited.
+    max_message_size: Option<usize>,
+    // What the message being assembled counts so far against `max_message_size`.
+    message_size: usize,
 }
 
 impl ZmqCodec {
@@ -40,7 +45,47 @@ impl ZmqCodec {
             state: DecoderState::Greeting,
             waiting_for: 64, // len of the greeting frame
             buffered_message: None,
+            max_message_size: None,
+            message_size: 0,
         }
+    }
+
+    /// Holds every frame decoded from now on to `max_message_size`, as
+    /// [`SocketOptions::max_message_size`] describes. `None` leaves messages unlimited.
+    pub(crate) fn set_max_message_size(&mut self, max_message_size: Option<usize>) {
+        self.max_message_size = max_message_size;
+    }
+
+    /// Admits a frame whose length its peer has just announced, before anything is reserved for
+    /// it, and returns the number of bytes to wait for.
+    ///
+    /// A command frame stands alone, and a message frame adds to the message being assembled.
+    /// Either counts its length and [`SocketOptions::FRAME_OVERHEAD`]. A frame that would take its
+    /// message past the limit fails with [`CodecError::MessageTooLarge`].
+    fn admit_frame(&mut self, frame: Frame, announced: u64) -> Result<usize, CodecError> {
+        let limit = match self.max_message_size {
+            Some(limit) => limit,
+            None => return Ok(announced as usize),
+        };
+        let assembled = if frame.command { 0 } else { self.message_size };
+        let size = (assembled as u64)
+            .checked_add(SocketOptions::FRAME_OVERHEAD as u64)
+            .and_then(|size| size.checked_add(announced));
+        let size = match size {
+            Some(size) if size <= limit as u64 => size,
+            // A size beyond u64::MAX exceeds every limit, and u64::MAX is its lower bound.
+            _ => {
+                return Err(CodecError::MessageTooLarge {
+                    size: size.unwrap_or(u64::MAX),
+                    limit,
+                })
+            }
+        };
+        if !frame.command {
+            // `size` is at most `limit`, so it fits a usize, and so does `announced` below it.
+            self.message_size = size as usize;
+        }
+        Ok(announced as usize)
     }
 }
 
@@ -83,12 +128,13 @@ impl Decoder for ZmqCodec {
                 self.decode(src)
             }
             DecoderState::FrameLen(frame) => {
-                self.state = DecoderState::Frame(frame);
-                self.waiting_for = if frame.long {
-                    src.get_u64() as usize
+                let announced = if frame.long {
+                    src.get_u64()
                 } else {
-                    src.get_u8() as usize
+                    u64::from(src.get_u8())
                 };
+                self.waiting_for = self.admit_frame(frame, announced)?;
+                self.state = DecoderState::Frame(frame);
                 self.decode(src)
             }
             DecoderState::Frame(frame) => {
@@ -108,6 +154,7 @@ impl Decoder for ZmqCodec {
                 if frame.more {
                     self.decode(src)
                 } else {
+                    self.message_size = 0;
                     // Quoth the Raven “Nevermore.”
                     Ok(Some(Message::Message(
                         self.buffered_message
@@ -210,5 +257,226 @@ pub(crate) mod tests {
             }
             _ => panic!("wrong message type"),
         }
+    }
+
+    const OVERHEAD: usize = SocketOptions::FRAME_OVERHEAD;
+
+    /// A codec past the greeting that holds every message to `limit`.
+    fn limited_codec(limit: usize) -> ZmqCodec {
+        let mut codec = ZmqCodec::new();
+        codec.set_max_message_size(Some(limit));
+        codec.waiting_for = 1;
+        codec.state = DecoderState::FrameHeader;
+        codec
+    }
+
+    /// One frame: its flags, its length as the frame announces it, and its body.
+    fn put_frame(bytes: &mut BytesMut, command: bool, more: bool, body: &[u8]) {
+        let long = body.len() > 255;
+        let mut flags = 0;
+        if more {
+            flags |= 0b0000_0001;
+        }
+        if long {
+            flags |= 0b0000_0010;
+        }
+        if command {
+            flags |= 0b0000_0100;
+        }
+        bytes.put_u8(flags);
+        if long {
+            bytes.put_u64(body.len() as u64);
+        } else {
+            bytes.put_u8(body.len() as u8);
+        }
+        bytes.extend_from_slice(body);
+    }
+
+    /// The header of a long frame that announces `announced` bytes and sends none of them.
+    fn long_header(command: bool, announced: u64) -> BytesMut {
+        let mut bytes = BytesMut::with_capacity(9);
+        bytes.put_u8(if command { 0b0000_0110 } else { 0b0000_0010 });
+        bytes.put_u64(announced);
+        bytes
+    }
+
+    fn message_frames(message: Message) -> Vec<Bytes> {
+        match message {
+            Message::Message(message) => message.into_vecdeque().into_iter().collect(),
+            other => panic!("expected a message, decoded {:?}", other),
+        }
+    }
+
+    #[test]
+    fn a_long_frame_announcing_more_than_the_limit_fails_before_anything_is_reserved() {
+        let mut codec = limited_codec(1024);
+        let mut bytes = long_header(false, 1 << 40);
+        let capacity = bytes.capacity();
+
+        let error = codec
+            .decode(&mut bytes)
+            .expect_err("a frame of 1 TiB exceeds a limit of 1 KiB");
+
+        match error {
+            CodecError::MessageTooLarge { size, limit } => {
+                assert_eq!(size, (1 << 40) + OVERHEAD as u64);
+                assert_eq!(limit, 1024);
+            }
+            other => panic!("expected MessageTooLarge, got {:?}", other),
+        }
+        assert!(
+            bytes.capacity() <= capacity,
+            "nothing is reserved for a refused frame"
+        );
+    }
+
+    #[test]
+    fn the_largest_length_a_peer_can_announce_fails_without_overflow() {
+        let mut codec = limited_codec(usize::MAX);
+        let mut bytes = long_header(false, u64::MAX);
+
+        let error = codec
+            .decode(&mut bytes)
+            .expect_err("no message holds u64::MAX bytes and a frame's handle");
+
+        assert!(matches!(
+            error,
+            CodecError::MessageTooLarge {
+                size: u64::MAX,
+                limit: usize::MAX
+            }
+        ));
+    }
+
+    #[test]
+    fn a_command_frame_above_the_limit_fails() {
+        let mut codec = limited_codec(64);
+        let mut bytes = long_header(true, 64);
+
+        let error = codec
+            .decode(&mut bytes)
+            .expect_err("a command counts its handle too, so 64 bytes exceed a limit of 64");
+
+        assert!(matches!(
+            error,
+            CodecError::MessageTooLarge { size, limit: 64 } if size == 64 + OVERHEAD as u64
+        ));
+    }
+
+    #[test]
+    fn a_message_exactly_at_the_limit_is_decoded() {
+        let body = vec![7u8; 300];
+        let mut codec = limited_codec(body.len() + OVERHEAD);
+        let mut bytes = BytesMut::new();
+        put_frame(&mut bytes, false, false, &body);
+
+        let message = codec
+            .decode(&mut bytes)
+            .expect("a message at the limit is admitted")
+            .expect("the whole message has arrived");
+
+        assert_eq!(message_frames(message), vec![Bytes::from(body)]);
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn a_multipart_message_counts_every_frame_against_the_limit() {
+        let mut codec = limited_codec(100 + 2 * OVERHEAD);
+        let mut bytes = BytesMut::new();
+        put_frame(&mut bytes, false, true, &[1u8; 60]);
+        put_frame(&mut bytes, false, false, &[2u8; 60]);
+
+        let error = codec
+            .decode(&mut bytes)
+            .expect_err("two frames of 60 bytes exceed a limit of 100 bytes and two handles");
+
+        assert!(matches!(
+            error,
+            CodecError::MessageTooLarge { size, .. } if size == 120 + 2 * OVERHEAD as u64
+        ));
+    }
+
+    #[test]
+    fn empty_frames_count_their_handles() {
+        let frames = 10;
+        let mut codec = limited_codec(frames * OVERHEAD);
+        let mut bytes = BytesMut::new();
+        for _ in 0..frames {
+            put_frame(&mut bytes, false, true, &[]);
+        }
+        put_frame(&mut bytes, false, false, &[]);
+
+        let error = codec
+            .decode(&mut bytes)
+            .expect_err("an eleventh empty frame exceeds the handles of ten");
+
+        assert!(matches!(
+            error,
+            CodecError::MessageTooLarge { size, .. } if size == ((frames + 1) * OVERHEAD) as u64
+        ));
+    }
+
+    #[test]
+    fn each_message_starts_counting_again() {
+        let mut codec = limited_codec(100 + 2 * OVERHEAD);
+        let mut bytes = BytesMut::new();
+        for _ in 0..3 {
+            put_frame(&mut bytes, false, true, &[1u8; 50]);
+            put_frame(&mut bytes, false, false, &[2u8; 50]);
+        }
+
+        for _ in 0..3 {
+            let message = codec
+                .decode(&mut bytes)
+                .expect("each message fits the limit on its own")
+                .expect("the whole message has arrived");
+            assert_eq!(
+                message_frames(message),
+                vec![Bytes::from(vec![1u8; 50]), Bytes::from(vec![2u8; 50])]
+            );
+        }
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn a_command_between_frames_leaves_the_message_count_alone() {
+        let mut ready = BytesMut::new();
+        ready.put_u8(5);
+        ready.extend_from_slice(b"READY");
+        let mut codec = limited_codec(100 + 2 * OVERHEAD);
+        let mut bytes = BytesMut::new();
+        put_frame(&mut bytes, false, true, &[1u8; 50]);
+        put_frame(&mut bytes, true, false, &ready);
+        put_frame(&mut bytes, false, false, &[2u8; 50]);
+
+        let command = codec
+            .decode(&mut bytes)
+            .expect("the command fits the limit on its own")
+            .expect("the command has arrived");
+        assert!(matches!(command, Message::Command(_)));
+        let message = codec
+            .decode(&mut bytes)
+            .expect("the message still fits the limit")
+            .expect("the whole message has arrived");
+
+        assert_eq!(
+            message_frames(message),
+            vec![Bytes::from(vec![1u8; 50]), Bytes::from(vec![2u8; 50])]
+        );
+    }
+
+    #[test]
+    fn without_a_limit_a_frame_reserves_what_it_announces() {
+        let mut codec = ZmqCodec::new();
+        codec.waiting_for = 1;
+        codec.state = DecoderState::FrameHeader;
+        let mut bytes = long_header(false, 1 << 20);
+
+        assert!(codec
+            .decode(&mut bytes)
+            .expect("an unlimited codec admits any frame")
+            .is_none());
+
+        assert!(bytes.capacity() >= 1 << 20);
     }
 }

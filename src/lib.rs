@@ -172,11 +172,33 @@ pub enum SocketEvent {
 #[derive(Default)]
 pub struct SocketOptions {
     pub(crate) peer_id: Option<PeerIdentity>,
+    pub(crate) max_message_size: Option<usize>,
 }
 
 impl SocketOptions {
+    /// What each frame counts towards [`Self::max_message_size`] beyond its own bytes: the handle
+    /// a decoded message keeps for every frame.
+    pub const FRAME_OVERHEAD: usize = std::mem::size_of::<bytes::Bytes>();
+
     pub fn peer_identity(&mut self, peer_id: PeerIdentity) -> &mut Self {
         self.peer_id = Some(peer_id);
+        self
+    }
+
+    /// Limits the size of every message a peer sends to this socket, as libzmq's
+    /// `ZMQ_MAXMSGSIZE` does.
+    ///
+    /// A message counts the bytes of all of its frames and [`Self::FRAME_OVERHEAD`] for each
+    /// frame, so a peer cannot grow a message without bound by sending empty frames. A command
+    /// frame, the `READY` of the opening handshake included, counts the same way on its own. The
+    /// decoder checks the length a peer announces for a frame before it reserves any room for the
+    /// frame. A frame that would take its message past `size` fails the peer's connection with
+    /// `CodecError::MessageTooLarge`: a socket drops that peer and keeps serving the others, and a
+    /// handshake that fails this way fails the `connect` that started it.
+    ///
+    /// Without this option a message has no limit.
+    pub fn max_message_size(&mut self, size: usize) -> &mut Self {
+        self.max_message_size = Some(size);
         self
     }
 }
