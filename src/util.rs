@@ -189,6 +189,11 @@ pub(crate) async fn peer_connected(
     mut raw_socket: FramedIo,
     backend: Arc<dyn MultiPeerBackend>,
 ) -> ZmqResult<PeerIdentity> {
+    // Every frame the peer sends, from its handshake on, is held to the socket's limit.
+    raw_socket
+        .read_half
+        .decoder_mut()
+        .set_max_message_size(backend.socket_options().max_message_size);
     greet_exchange(&mut raw_socket).await?;
     let mut props = None;
     if let Some(identity) = &backend.socket_options().peer_id {
