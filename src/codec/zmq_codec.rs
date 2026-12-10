@@ -100,67 +100,67 @@ impl Decoder for ZmqCodec {
     type Item = Message;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if src.len() < self.waiting_for {
-            src.reserve(self.waiting_for - src.len());
-            return Ok(None);
-        }
-        match self.state {
-            DecoderState::Greeting => {
-                if src[0] != 0xff {
-                    return Err(CodecError::Decode("Bad first byte of greeting"));
-                }
-                self.state = DecoderState::FrameHeader;
-                self.waiting_for = 1;
-                Ok(Some(Message::Greeting(ZmqGreeting::try_from(
-                    src.split_to(64).freeze(),
-                )?)))
+        // One read can hold thousands of frames, so the decoder steps through its states in a
+        // loop: its stack never depends on how many frames a peer sends at once.
+        loop {
+            if src.len() < self.waiting_for {
+                src.reserve(self.waiting_for - src.len());
+                return Ok(None);
             }
-            DecoderState::FrameHeader => {
-                let flags = src.get_u8();
-
-                let frame = Frame {
-                    command: (flags & 0b0000_0100) != 0,
-                    long: (flags & 0b0000_0010) != 0,
-                    more: (flags & 0b0000_0001) != 0,
-                };
-                self.state = DecoderState::FrameLen(frame);
-                self.waiting_for = if frame.long { 8 } else { 1 };
-                self.decode(src)
-            }
-            DecoderState::FrameLen(frame) => {
-                let announced = if frame.long {
-                    src.get_u64()
-                } else {
-                    u64::from(src.get_u8())
-                };
-                self.waiting_for = self.admit_frame(frame, announced)?;
-                self.state = DecoderState::Frame(frame);
-                self.decode(src)
-            }
-            DecoderState::Frame(frame) => {
-                let data = src.split_to(self.waiting_for);
-                self.state = DecoderState::FrameHeader;
-                self.waiting_for = 1;
-                if frame.command {
-                    return Ok(Some(Message::Command(ZmqCommand::try_from(data.freeze())?)));
+            match self.state {
+                DecoderState::Greeting => {
+                    if src[0] != 0xff {
+                        return Err(CodecError::Decode("Bad first byte of greeting"));
+                    }
+                    self.state = DecoderState::FrameHeader;
+                    self.waiting_for = 1;
+                    return Ok(Some(Message::Greeting(ZmqGreeting::try_from(
+                        src.split_to(64).freeze(),
+                    )?)));
                 }
+                DecoderState::FrameHeader => {
+                    let flags = src.get_u8();
 
-                // process incoming message frame
-                match &mut self.buffered_message {
-                    Some(v) => v.push_back(data.freeze()),
-                    None => self.buffered_message = Some(ZmqMessage::from(data.freeze())),
+                    let frame = Frame {
+                        command: (flags & 0b0000_0100) != 0,
+                        long: (flags & 0b0000_0010) != 0,
+                        more: (flags & 0b0000_0001) != 0,
+                    };
+                    self.state = DecoderState::FrameLen(frame);
+                    self.waiting_for = if frame.long { 8 } else { 1 };
                 }
+                DecoderState::FrameLen(frame) => {
+                    let announced = if frame.long {
+                        src.get_u64()
+                    } else {
+                        u64::from(src.get_u8())
+                    };
+                    self.waiting_for = self.admit_frame(frame, announced)?;
+                    self.state = DecoderState::Frame(frame);
+                }
+                DecoderState::Frame(frame) => {
+                    let data = src.split_to(self.waiting_for);
+                    self.state = DecoderState::FrameHeader;
+                    self.waiting_for = 1;
+                    if frame.command {
+                        return Ok(Some(Message::Command(ZmqCommand::try_from(data.freeze())?)));
+                    }
 
-                if frame.more {
-                    self.decode(src)
-                } else {
-                    self.message_size = 0;
-                    // Quoth the Raven “Nevermore.”
-                    Ok(Some(Message::Message(
-                        self.buffered_message
-                            .take()
-                            .expect("Corrupted decoder state"),
-                    )))
+                    // process incoming message frame
+                    match &mut self.buffered_message {
+                        Some(v) => v.push_back(data.freeze()),
+                        None => self.buffered_message = Some(ZmqMessage::from(data.freeze())),
+                    }
+
+                    if !frame.more {
+                        self.message_size = 0;
+                        // Quoth the Raven “Nevermore.”
+                        return Ok(Some(Message::Message(
+                            self.buffered_message
+                                .take()
+                                .expect("Corrupted decoder state"),
+                        )));
+                    }
                 }
             }
         }
@@ -463,6 +463,117 @@ pub(crate) mod tests {
             message_frames(message),
             vec![Bytes::from(vec![1u8; 50]), Bytes::from(vec![2u8; 50])]
         );
+    }
+
+    /// Set in a child process that runs one test's body on a bounded stack.
+    const BOUNDED_STACK_CHILD: &str = "ZEROMQ_BOUNDED_STACK_TEST_CHILD";
+
+    /// The stack of a Tokio worker thread, where a socket decodes its peers' frames.
+    const WORKER_STACK: usize = 2 * 1024 * 1024;
+
+    /// Runs `body` on a thread with a worker's stack, in a child process running only the test at
+    /// `test`, since a stack overflow aborts the process instead of failing the test.
+    fn on_a_bounded_stack(test: &str, body: fn()) {
+        if std::env::var_os(BOUNDED_STACK_CHILD).is_some() {
+            std::thread::Builder::new()
+                .stack_size(WORKER_STACK)
+                .spawn(body)
+                .expect("a thread with a worker's stack starts")
+                .join()
+                .expect("the body runs to its end on a worker's stack");
+            eprintln!("bounded stack test completed");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", test, "--nocapture"])
+            .env(BOUNDED_STACK_CHILD, "1")
+            .output()
+            .expect("the test binary runs again as a child");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "the decoder's process failed: {}\n{}",
+            output.status,
+            stderr
+        );
+        assert!(
+            stderr.contains("bounded stack test completed"),
+            "the child ran the test's body: {}",
+            stderr
+        );
+    }
+
+    #[test]
+    fn thousands_of_empty_frames_decode_on_a_bounded_stack() {
+        on_a_bounded_stack(
+            "codec::zmq_codec::tests::thousands_of_empty_frames_decode_on_a_bounded_stack",
+            || {
+                let mut codec = ZmqCodec::new();
+                codec.state = DecoderState::FrameHeader;
+                codec.waiting_for = 1;
+                let mut input = BytesMut::from([1, 0].repeat(7_000).as_slice());
+                input.extend_from_slice(&[0, 0]);
+
+                let frames = message_frames(
+                    codec
+                        .decode(&mut input)
+                        .expect("decode success")
+                        .expect("the whole message has arrived"),
+                );
+
+                assert_eq!(frames.len(), 7_001);
+                assert!(frames.iter().all(Bytes::is_empty));
+                assert!(input.is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn a_burst_of_empty_frames_past_the_limit_fails_on_a_bounded_stack() {
+        on_a_bounded_stack(
+            "codec::zmq_codec::tests::a_burst_of_empty_frames_past_the_limit_fails_on_a_bounded_stack",
+            || {
+                let frames = 7_000;
+                let mut codec = limited_codec(frames * OVERHEAD);
+                let mut input = BytesMut::from([1, 0].repeat(2 * frames).as_slice());
+
+                let error = codec
+                    .decode(&mut input)
+                    .expect_err("an empty frame past the handles of 7,000 exceeds the limit");
+
+                assert!(matches!(
+                    error,
+                    CodecError::MessageTooLarge { size, .. }
+                        if size == ((frames + 1) * OVERHEAD) as u64
+                ));
+            },
+        );
+    }
+
+    #[test]
+    fn a_fragmented_message_keeps_its_empty_frames_and_the_message_after_it() {
+        let mut codec = ZmqCodec::new();
+        codec.state = DecoderState::FrameHeader;
+        codec.waiting_for = 1;
+        let mut wire = [1, 0].repeat(7_000);
+        wire.extend_from_slice(&[0, 1, b'x', 0, 1, b'y']);
+        let mut input = BytesMut::new();
+        let mut messages = Vec::new();
+
+        // Odd chunks split frame headers as well as the boundary between the messages.
+        for chunk in wire.chunks(127) {
+            input.extend_from_slice(chunk);
+            while let Some(message) = codec.decode(&mut input).expect("decode success") {
+                messages.push(message_frames(message));
+            }
+        }
+
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].len(), 7_001);
+        assert!(messages[0].iter().take(7_000).all(Bytes::is_empty));
+        assert_eq!(messages[0][7_000], Bytes::from_static(b"x"));
+        assert_eq!(messages[1], vec![Bytes::from_static(b"y")]);
+        assert!(input.is_empty());
     }
 
     #[test]

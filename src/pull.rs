@@ -5,7 +5,7 @@ use crate::transport::AcceptStopHandle;
 use crate::util::PeerIdentity;
 use crate::{
     Endpoint, MultiPeerBackend, Socket, SocketEvent, SocketOptions, SocketRecv, SocketType,
-    ZmqMessage, ZmqResult,
+    ZmqError, ZmqMessage, ZmqResult,
 };
 
 use async_trait::async_trait;
@@ -54,17 +54,21 @@ impl Socket for PullSocket {
 
 #[async_trait]
 impl SocketRecv for PullSocket {
+    /// Receives the next message from any peer. A peer whose frames fail to decode, or that sends
+    /// a command or a greeting once its handshake is done, breaks the protocol: the socket drops
+    /// that peer and keeps receiving from the others.
     async fn recv(&mut self) -> ZmqResult<ZmqMessage> {
         loop {
             match self.fair_queue.next().await {
                 Some((_peer_id, Ok(Message::Message(message)))) => {
                     return Ok(message);
                 }
-                Some((_peer_id, Ok(msg))) => todo!("Unimplemented message: {:?}", msg),
-                Some((peer_id, Err(_))) => {
+                Some((peer_id, Ok(Message::Command(_) | Message::Greeting(_)) | Err(_))) => {
                     self.backend.peer_disconnected(&peer_id);
                 }
-                None => todo!(),
+                // The queue waits for peers while it has none, so it never ends while the socket
+                // lives.
+                None => return Err(ZmqError::NoMessage),
             };
         }
     }
