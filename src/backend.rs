@@ -1,3 +1,4 @@
+use crate::async_rt;
 use crate::codec::{FramedIo, Message, ZmqFramedRead, ZmqFramedWrite};
 use crate::fair_queue::QueueInner;
 use crate::util::PeerIdentity;
@@ -8,18 +9,31 @@ use crate::{
 use async_trait::async_trait;
 use crossbeam_queue::SegQueue;
 use dashmap::DashMap;
-use futures_channel::mpsc;
-use futures_util::SinkExt;
+use futures_channel::{mpsc, oneshot};
+use futures_util::lock::Mutex as AsyncMutex;
+use futures_util::{select, AsyncReadExt, FutureExt, SinkExt};
 use parking_lot::Mutex;
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 pub(crate) struct Peer {
     pub(crate) send_queue: ZmqFramedWrite,
 }
 
+/// The writer of one connection of a [`GenericSocketBackend`]. A send clones it out of the peer
+/// table and drops the table's guard before it waits for the peer, so that registering or
+/// forgetting a peer never waits for a send.
+type SharedWriter = Arc<AsyncMutex<ZmqFramedWrite>>;
+
+pub(crate) struct GenericPeer {
+    pub(crate) writer: SharedWriter,
+    /// Ends the task that watches a connection the socket never reads from, once the socket has
+    /// forgotten the peer by itself.
+    _close_watch: Option<oneshot::Sender<()>>,
+}
+
 pub(crate) struct GenericSocketBackend {
-    pub(crate) peers: DashMap<PeerIdentity, Peer>,
+    pub(crate) peers: DashMap<PeerIdentity, GenericPeer>,
     fair_queue_inner: Option<Arc<Mutex<QueueInner<ZmqFramedRead, PeerIdentity>>>>,
     pub(crate) round_robin: SegQueue<PeerIdentity>,
     socket_type: SocketType,
@@ -43,6 +57,13 @@ impl GenericSocketBackend {
         }
     }
 
+    /// The writer of a peer's connection, cloned out of the peer table so that the caller can
+    /// wait on it without holding the table's guard.
+    pub(crate) fn writer(&self, peer_id: &PeerIdentity) -> Option<SharedWriter> {
+        let peer = self.peers.get(peer_id)?;
+        Some(Arc::clone(&peer.writer))
+    }
+
     pub(crate) async fn send_round_robin(&self, message: Message) -> ZmqResult<PeerIdentity> {
         // In normal scenario this will always be only 1 iteration
         // There can be special case when peer has disconnected and his id is still in
@@ -63,21 +84,76 @@ impl GenericSocketBackend {
                     }
                 },
             };
-            let send_result = match self.peers.get_mut(&next_peer_id) {
-                Some(mut peer) => peer.send_queue.send(message).await,
+            let writer = match self.writer(&next_peer_id) {
+                Some(writer) => writer,
                 None => continue,
             };
+            let send_result = writer.lock().await.send(message).await;
             return match send_result {
                 Ok(()) => {
                     self.round_robin.push(next_peer_id.clone());
                     Ok(next_peer_id)
                 }
                 Err(e) => {
-                    self.peer_disconnected(&next_peer_id);
+                    self.forget_connection(&next_peer_id, &Arc::downgrade(&writer));
                     Err(e.into())
                 }
             };
         }
+    }
+
+    /// Forgets a peer if `writer` is still its connection's writer, so that a new connection of
+    /// a peer with the same identity stays.
+    fn forget_connection(&self, peer_id: &PeerIdentity, writer: &Weak<AsyncMutex<ZmqFramedWrite>>) {
+        let removed = self.peers.remove_if(peer_id, |_, peer| {
+            std::ptr::eq(Arc::as_ptr(&peer.writer), writer.as_ptr())
+        });
+        if removed.is_some() {
+            if let Some(inner) = &self.fair_queue_inner {
+                inner.lock().remove(peer_id);
+            }
+            self.report_disconnected(peer_id);
+        }
+    }
+
+    /// Reports on the socket's monitor that the socket forgot a peer, as a REP socket does.
+    fn report_disconnected(&self, peer_id: &PeerIdentity) {
+        if let Some(monitor) = self.socket_monitor.lock().as_mut() {
+            let _ = monitor.try_send(SocketEvent::Disconnected(peer_id.clone()));
+        }
+    }
+}
+
+/// Waits until the peer of a connection the socket never reads from closes the connection, or
+/// sends anything once its handshake is done, which breaks the protocol of a socket that only
+/// sends. The socket then forgets the peer, so that the connection closes and frees its place
+/// under the socket's connection limit. Ends without doing so once the socket has forgotten the
+/// peer by itself.
+async fn watch_for_close(
+    backend: Weak<GenericSocketBackend>,
+    peer_id: PeerIdentity,
+    writer: Weak<AsyncMutex<ZmqFramedWrite>>,
+    read_half: ZmqFramedRead,
+    forgotten: oneshot::Receiver<()>,
+) {
+    // Bytes the peer sent right after its handshake were read along with it.
+    let sent_after_handshake = !read_half.read_buffer().is_empty();
+    let mut read_half = read_half.into_inner();
+    if !sent_after_handshake {
+        let mut probe = [0u8; 1];
+        let mut forgotten = forgotten.fuse();
+        select! {
+            _ = forgotten => return,
+            _ = read_half.read(&mut probe).fuse() => {}
+        }
+    }
+    drop(read_half);
+    if let Some(backend) = backend.upgrade() {
+        log::debug!(
+            "Peer {:?} closed its connection or sent data to a socket that only sends",
+            peer_id
+        );
+        backend.forget_connection(&peer_id, &writer);
     }
 }
 
@@ -103,23 +179,53 @@ impl SocketBackend for GenericSocketBackend {
 impl MultiPeerBackend for GenericSocketBackend {
     async fn peer_connected(self: Arc<Self>, peer_id: &PeerIdentity, io: FramedIo) {
         let (recv_queue, send_queue) = io.into_parts();
-        self.peers.insert(peer_id.clone(), Peer { send_queue });
-        self.round_robin.push(peer_id.clone());
+        let writer = Arc::new(AsyncMutex::new(send_queue));
         match &self.fair_queue_inner {
-            None => {}
             Some(inner) => {
+                self.peers.insert(
+                    peer_id.clone(),
+                    GenericPeer {
+                        writer,
+                        _close_watch: None,
+                    },
+                );
+                self.round_robin.push(peer_id.clone());
                 inner.lock().insert(peer_id.clone(), recv_queue);
             }
-        };
+            None => {
+                // Nothing reads this socket's peers, so a task watches each connection for its
+                // end.
+                let (close_watch, forgotten) = oneshot::channel();
+                let watched_writer = Arc::downgrade(&writer);
+                self.peers.insert(
+                    peer_id.clone(),
+                    GenericPeer {
+                        writer,
+                        _close_watch: Some(close_watch),
+                    },
+                );
+                self.round_robin.push(peer_id.clone());
+                async_rt::task::spawn(watch_for_close(
+                    Arc::downgrade(&self),
+                    peer_id.clone(),
+                    watched_writer,
+                    recv_queue,
+                    forgotten,
+                ));
+            }
+        }
     }
 
     fn peer_disconnected(&self, peer_id: &PeerIdentity) {
-        self.peers.remove(peer_id);
+        let removed = self.peers.remove(peer_id);
         match &self.fair_queue_inner {
             None => {}
             Some(inner) => {
                 inner.lock().remove(peer_id);
             }
         };
+        if removed.is_some() {
+            self.report_disconnected(peer_id);
+        }
     }
 }

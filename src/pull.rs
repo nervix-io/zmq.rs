@@ -25,13 +25,15 @@ pub struct PullSocket {
 #[async_trait]
 impl Socket for PullSocket {
     fn with_options(options: SocketOptions) -> Self {
-        let fair_queue = FairQueue::new(true);
+        let mut fair_queue = FairQueue::new(true);
+        let backend = Arc::new(GenericSocketBackend::with_options(
+            Some(fair_queue.inner()),
+            SocketType::PULL,
+            options,
+        ));
+        fair_queue.forget_peers_whose_stream_ends(&backend);
         Self {
-            backend: Arc::new(GenericSocketBackend::with_options(
-                Some(fair_queue.inner()),
-                SocketType::PULL,
-                options,
-            )),
+            backend,
             fair_queue,
             binds: HashMap::new(),
         }

@@ -32,13 +32,15 @@ impl Drop for RouterSocket {
 #[async_trait]
 impl Socket for RouterSocket {
     fn with_options(options: SocketOptions) -> Self {
-        let fair_queue = FairQueue::new(true);
+        let mut fair_queue = FairQueue::new(true);
+        let backend = Arc::new(GenericSocketBackend::with_options(
+            Some(fair_queue.inner()),
+            SocketType::ROUTER,
+            options,
+        ));
+        fair_queue.forget_peers_whose_stream_ends(&backend);
         Self {
-            backend: Arc::new(GenericSocketBackend::with_options(
-                Some(fair_queue.inner()),
-                SocketType::ROUTER,
-                options,
-            )),
+            backend,
             binds: HashMap::new(),
             fair_queue,
         }
@@ -83,9 +85,9 @@ impl SocketSend for RouterSocket {
     async fn send(&mut self, mut message: ZmqMessage) -> ZmqResult<()> {
         assert!(message.len() > 1);
         let peer_id: PeerIdentity = message.pop_front().unwrap().try_into()?;
-        match self.backend.peers.get_mut(&peer_id) {
-            Some(mut peer) => {
-                peer.send_queue.send(Message::Message(message)).await?;
+        match self.backend.writer(&peer_id) {
+            Some(writer) => {
+                writer.lock().await.send(Message::Message(message)).await?;
                 Ok(())
             }
             None => Err(ZmqError::Other("Destination client not found by identity")),
