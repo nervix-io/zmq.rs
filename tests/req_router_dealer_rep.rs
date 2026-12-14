@@ -55,8 +55,23 @@ mod test {
         let router_events: Vec<_> = router_monitor.collect().await;
         let dealer_events: Vec<_> = dealer_monitor.collect().await;
         let rep_events: Vec<_> = rep_monitor.collect().await;
-        assert_eq!(2, router_events.len(), "{:?}", &router_events);
-        assert_eq!(2, dealer_events.len(), "{:?}", &dealer_events);
+        // Listening and Accepted, then Disconnected if the socket noticed its peer leave while the
+        // proxy still read it.
+        for events in [&router_events, &dealer_events] {
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [_, zeromq::SocketEvent::Accepted(..)]
+                        | [
+                            _,
+                            zeromq::SocketEvent::Accepted(..),
+                            zeromq::SocketEvent::Disconnected(_)
+                        ]
+                ),
+                "{:?}",
+                events
+            );
+        }
         assert_eq!(1, rep_events.len(), "{:?}", &rep_events);
 
         Ok(())

@@ -4,11 +4,12 @@
 #![cfg(feature = "tokio-runtime")]
 
 use bytes::{BufMut, BytesMut};
+use futures_util::StreamExt;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use zeromq::prelude::*;
-use zeromq::{Endpoint, PullSocket, PushSocket, ZmqError, ZmqMessage};
+use zeromq::{Endpoint, PullSocket, PushSocket, SocketEvent, ZmqError, ZmqMessage};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -140,4 +141,39 @@ async fn a_bound_push_socket_drops_a_peer_that_sends_after_its_handshake() {
         .await
         .expect_err("the socket has no peer left");
     assert!(matches!(error, ZmqError::ReturnToSender { .. }));
+}
+
+/// A socket that forgets a peer whose connection ended reports it on its monitor, so that its
+/// user can tell, for example, that a connecting socket has lost the one peer it connected to.
+#[tokio::test]
+async fn a_socket_reports_a_peer_it_forgot_on_its_monitor() {
+    let mut push = PushSocket::new();
+    let endpoint = push
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("loopback binds");
+    let mut pull = PullSocket::new();
+    let mut events = pull.monitor();
+    pull.connect(&endpoint.to_string())
+        .await
+        .expect("the PULL socket connects");
+    // A PULL socket reads its peer, and notices its end, only while it is received from.
+    let _receiving = tokio::spawn(async move { pull.recv().await });
+
+    drop(push);
+
+    let disconnected = tokio::time::timeout(WAIT, async {
+        loop {
+            match events.next().await {
+                Some(SocketEvent::Disconnected(_)) => return,
+                Some(_) => continue,
+                None => panic!("the socket's monitor closed"),
+            }
+        }
+    })
+    .await;
+    assert!(
+        disconnected.is_ok(),
+        "the socket forgot its peer without reporting it"
+    );
 }

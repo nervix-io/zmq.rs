@@ -112,6 +112,14 @@ impl GenericSocketBackend {
             if let Some(inner) = &self.fair_queue_inner {
                 inner.lock().remove(peer_id);
             }
+            self.report_disconnected(peer_id);
+        }
+    }
+
+    /// Reports on the socket's monitor that the socket forgot a peer, as a REP socket does.
+    fn report_disconnected(&self, peer_id: &PeerIdentity) {
+        if let Some(monitor) = self.socket_monitor.lock().as_mut() {
+            let _ = monitor.try_send(SocketEvent::Disconnected(peer_id.clone()));
         }
     }
 }
@@ -209,12 +217,15 @@ impl MultiPeerBackend for GenericSocketBackend {
     }
 
     fn peer_disconnected(&self, peer_id: &PeerIdentity) {
-        self.peers.remove(peer_id);
+        let removed = self.peers.remove(peer_id);
         match &self.fair_queue_inner {
             None => {}
             Some(inner) => {
                 inner.lock().remove(peer_id);
             }
         };
+        if removed.is_some() {
+            self.report_disconnected(peer_id);
+        }
     }
 }
