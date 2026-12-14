@@ -44,7 +44,6 @@ use crate::transport::{AcceptStopHandle, Admission};
 use util::PeerIdentity;
 
 use async_trait::async_trait;
-use asynchronous_codec::FramedWrite;
 use futures_channel::mpsc;
 use futures_util::{select, FutureExt};
 use parking_lot::Mutex;
@@ -174,11 +173,22 @@ pub enum SocketEvent {
     Disconnected(PeerIdentity),
 }
 
-#[derive(Default)]
 pub struct SocketOptions {
     pub(crate) peer_id: Option<PeerIdentity>,
     pub(crate) max_message_size: Option<usize>,
     pub(crate) connection_limit: Option<Arc<ConnectionLimit>>,
+    pub(crate) send_high_water_mark: usize,
+}
+
+impl Default for SocketOptions {
+    fn default() -> Self {
+        Self {
+            peer_id: None,
+            max_message_size: None,
+            connection_limit: None,
+            send_high_water_mark: DEFAULT_SEND_HIGH_WATER_MARK,
+        }
+    }
 }
 
 impl SocketOptions {
@@ -228,6 +238,20 @@ impl SocketOptions {
     /// Without this option the socket accepts any number of connections.
     pub fn max_connections(&mut self, limit: usize) -> &mut Self {
         self.connection_limit = Some(Arc::new(ConnectionLimit::new(limit)));
+        self
+    }
+
+    /// Sets how many bytes of messages a connection holds, not yet written, before a send to it
+    /// waits for the connection to take them, and before a PUB socket drops a message for that
+    /// subscriber. A connection holds a message's own bytes until it has written them, without
+    /// copying them, and counts each frame's bytes and header.
+    ///
+    /// A send to a connection holding fewer bytes is queued whatever its size. A mark of `1`
+    /// queues a message only for a connection that holds none.
+    ///
+    /// Without this option the mark is 128 KiB.
+    pub fn send_high_water_mark(&mut self, bytes: usize) -> &mut Self {
+        self.send_high_water_mark = bytes;
         self
     }
 }

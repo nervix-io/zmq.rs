@@ -4,8 +4,8 @@ use super::greeting::ZmqGreeting;
 use super::Message;
 use crate::{SocketOptions, ZmqMessage};
 
-use asynchronous_codec::{Decoder, Encoder};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use asynchronous_codec::Decoder;
+use bytes::{Buf, BytesMut};
 
 use std::convert::TryFrom;
 
@@ -167,51 +167,10 @@ impl Decoder for ZmqCodec {
     }
 }
 
-impl ZmqCodec {
-    fn _encode_frame(&mut self, frame: &Bytes, dst: &mut BytesMut, more: bool) {
-        let mut flags: u8 = 0;
-        if more {
-            flags |= 0b0000_0001;
-        }
-        let len = frame.len();
-        if len > 255 {
-            flags |= 0b0000_0010;
-            dst.reserve(len + 9);
-        } else {
-            dst.reserve(len + 2);
-        }
-        dst.put_u8(flags);
-        if len > 255 {
-            dst.put_u64(len as u64);
-        } else {
-            dst.put_u8(len as u8);
-        }
-        dst.extend_from_slice(frame.as_ref());
-    }
-}
-
-impl Encoder for ZmqCodec {
-    type Error = CodecError;
-    type Item<'a> = Message;
-
-    fn encode(&mut self, message: Self::Item<'_>, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        match message {
-            Message::Greeting(payload) => dst.unsplit(payload.into()),
-            Message::Command(command) => dst.unsplit(command.into()),
-            Message::Message(message) => {
-                let last_element = message.len() - 1;
-                for (idx, part) in message.iter().enumerate() {
-                    self._encode_frame(part, dst, idx != last_element);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use bytes::{BufMut, Bytes};
 
     #[test]
     pub fn test_message_decode_1() {
