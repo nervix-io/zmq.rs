@@ -4,13 +4,13 @@ use tokio::net::{TcpListener, TcpStream};
 #[cfg(any(feature = "async-std-runtime", feature = "async-dispatcher-runtime"))]
 use async_std::net::{TcpListener, TcpStream};
 
-use super::make_framed;
-use super::AcceptStopHandle;
+use super::{make_admitted_framed, make_framed};
+use super::{AcceptStopHandle, Admission, Admitted};
 use crate::async_rt;
 use crate::codec::FramedIo;
 use crate::endpoint::{Endpoint, Host, Port};
 use crate::task_handle::TaskHandle;
-use crate::ZmqResult;
+use crate::{ZmqError, ZmqResult};
 
 use futures_util::{select, FutureExt};
 
@@ -25,13 +25,15 @@ pub(crate) async fn connect(host: &Host, port: Port) -> ZmqResult<(FramedIo, End
     Ok((make_framed(raw_socket), Endpoint::from_tcp_addr(peer_addr)))
 }
 
-pub(crate) async fn begin_accept<T>(
+pub(crate) async fn begin_accept<T, R>(
     mut host: Host,
     port: Port,
+    admission: Admission<R>,
     cback: impl Fn(ZmqResult<(FramedIo, Endpoint)>) -> T + Send + 'static,
 ) -> ZmqResult<(Endpoint, AcceptStopHandle)>
 where
     T: std::future::Future<Output = ()> + Send + 'static,
+    R: Fn(Endpoint, usize) + Send + 'static,
 {
     let listener = TcpListener::bind((host.to_string().as_str(), port)).await?;
     let resolved_addr = listener.local_addr()?;
@@ -41,20 +43,27 @@ where
         loop {
             select! {
                 incoming = listener.accept().fuse() => {
-                    let maybe_accepted: Result<_, _> = incoming
-                        .and_then(|(raw_socket, remote_addr)| {
-                            raw_socket
+                    let (raw_socket, remote_addr) = match incoming {
+                        Ok(accepted) => accepted,
+                        Err(err) => {
+                            async_rt::task::spawn(cback(Err(err.into())));
+                            continue;
+                        }
+                    };
+                    let remote = Endpoint::from_tcp_addr(remote_addr);
+                    match admission.admit() {
+                        Admitted::Refused { max_connections } => {
+                            drop(raw_socket);
+                            (admission.refused)(remote, max_connections);
+                        }
+                        Admitted::Connection(slot) => {
+                            let maybe_accepted = raw_socket
                                 .set_nodelay(true)
-                                .map(|_| (raw_socket, remote_addr))
-                        })
-                        .map(|(raw_socket, remote_addr)| {
-                            (
-                                make_framed(raw_socket),
-                                Endpoint::from_tcp_addr(remote_addr),
-                            )
-                        })
-                        .map_err(|err| err.into());
-                    async_rt::task::spawn(cback(maybe_accepted));
+                                .map(|()| (make_admitted_framed(raw_socket, slot), remote))
+                                .map_err(ZmqError::from);
+                            async_rt::task::spawn(cback(maybe_accepted));
+                        }
+                    }
                 }
                 _ = stop_callback => {
                     break

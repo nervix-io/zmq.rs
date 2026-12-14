@@ -3,6 +3,7 @@
 mod async_rt;
 mod backend;
 mod codec;
+mod connection_limit;
 mod dealer;
 mod endpoint;
 mod error;
@@ -38,7 +39,8 @@ pub use crate::router::*;
 pub use crate::sub::*;
 
 use crate::codec::*;
-use crate::transport::AcceptStopHandle;
+use crate::connection_limit::ConnectionLimit;
+use crate::transport::{AcceptStopHandle, Admission};
 use util::PeerIdentity;
 
 use async_trait::async_trait;
@@ -164,6 +166,9 @@ pub enum SocketEvent {
     Listening(Endpoint),
     Accepted(Endpoint, PeerIdentity),
     AcceptFailed(ZmqError),
+    /// A peer at this endpoint connected while the socket held its maximum of connections (see
+    /// [`SocketOptions::max_connections`]), so the socket closed the connection at once.
+    AcceptRefused(Endpoint),
     Closed,
     CloseFailed,
     Disconnected(PeerIdentity),
@@ -173,6 +178,7 @@ pub enum SocketEvent {
 pub struct SocketOptions {
     pub(crate) peer_id: Option<PeerIdentity>,
     pub(crate) max_message_size: Option<usize>,
+    pub(crate) connection_limit: Option<Arc<ConnectionLimit>>,
 }
 
 impl SocketOptions {
@@ -199,6 +205,29 @@ impl SocketOptions {
     /// Without this option a message has no limit.
     pub fn max_message_size(&mut self, size: usize) -> &mut Self {
         self.max_message_size = Some(size);
+        self
+    }
+
+    /// Limits how many connections the socket holds from the peers it accepts on its bound
+    /// endpoints. One count covers every endpoint the socket binds.
+    ///
+    /// A connection counts from the moment the socket accepts it, its handshake included, until
+    /// the connection is closed. A connection accepted while the socket already holds `limit`
+    /// connections is closed at once, before any byte is exchanged: the socket logs it at debug
+    /// level and reports [`SocketEvent::AcceptRefused`] on its monitor. Its peer sees the
+    /// connection end and may connect again later. A limit of `0` refuses every connection.
+    ///
+    /// A peer that disconnects frees its place as soon as the socket notices that the
+    /// connection ended: PULL, DEALER, ROUTER, REP and SUB sockets notice it while they are
+    /// received from, a PUB socket while it reads its subscribers' subscriptions, and a PUSH
+    /// socket, which never reads its peers' messages, watches every connection for its end. A
+    /// REQ socket notices it when a request to that peer fails.
+    ///
+    /// Connections the socket makes itself with [`Socket::connect`] do not count.
+    ///
+    /// Without this option the socket accepts any number of connections.
+    pub fn max_connections(&mut self, limit: usize) -> &mut Self {
+        self.connection_limit = Some(Arc::new(ConnectionLimit::new(limit)));
         self
     }
 }
@@ -279,7 +308,21 @@ pub trait Socket: Sized + Send {
             }
         };
 
-        let (endpoint, stop_handle) = transport::begin_accept(endpoint, cback).await?;
+        let refused_backend = self.backend();
+        let admission = Admission {
+            limit: self.backend().socket_options().connection_limit.clone(),
+            refused: move |remote: Endpoint, max_connections: usize| {
+                log::debug!(
+                    "Closed the connection of {} at once: the socket already holds its maximum of {} connections",
+                    remote,
+                    max_connections
+                );
+                if let Some(monitor) = refused_backend.monitor().lock().as_mut() {
+                    let _ = monitor.try_send(SocketEvent::AcceptRefused(remote));
+                }
+            },
+        };
+        let (endpoint, stop_handle) = transport::begin_accept(endpoint, admission, cback).await?;
 
         if let Some(monitor) = self.backend().monitor().lock().as_mut() {
             let _ = monitor.try_send(SocketEvent::Listening(endpoint.clone()));
