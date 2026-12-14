@@ -4,13 +4,15 @@
 mod command;
 mod error;
 mod framed;
+mod framed_write;
 mod greeting;
 pub(crate) mod mechanism;
 mod zmq_codec;
 
 pub(crate) use command::{ZmqCommand, ZmqCommandName};
 pub(crate) use error::{CodecError, CodecResult};
-pub(crate) use framed::{FrameableRead, FrameableWrite, FramedIo, ZmqFramedRead, ZmqFramedWrite};
+pub(crate) use framed::{FrameableRead, FramedIo, ZmqFramedRead, ZmqFramedWrite};
+pub(crate) use framed_write::DEFAULT_SEND_HIGH_WATER_MARK;
 pub(crate) use greeting::{ZmqGreeting, ZmtpVersion};
 pub(crate) use zmq_codec::ZmqCodec;
 

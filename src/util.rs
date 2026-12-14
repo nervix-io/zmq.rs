@@ -96,7 +96,7 @@ impl From<PeerIdentity> for Vec<u8> {
 
 pub(crate) struct Peer {
     pub(crate) _identity: PeerIdentity,
-    pub(crate) send_queue: FramedWrite<Box<dyn FrameableWrite>, ZmqCodec>,
+    pub(crate) send_queue: ZmqFramedWrite,
     pub(crate) recv_queue: FramedRead<Box<dyn FrameableRead>, ZmqCodec>,
 }
 
@@ -194,6 +194,9 @@ pub(crate) async fn peer_connected(
         .read_half
         .decoder_mut()
         .set_max_message_size(backend.socket_options().max_message_size);
+    raw_socket
+        .write_half
+        .set_send_high_water_mark(backend.socket_options().send_high_water_mark);
     greet_exchange(&mut raw_socket).await?;
     let mut props = None;
     if let Some(identity) = &backend.socket_options().peer_id {
