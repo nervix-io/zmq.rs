@@ -226,7 +226,7 @@ async fn accepted(events: &mut mpsc::Receiver<SocketEvent>) {
     loop {
         match next_event(events).await {
             SocketEvent::Accepted(..) => return,
-            SocketEvent::AcceptRefused(_) => continue,
+            SocketEvent::AcceptRefused(_) | SocketEvent::Disconnected(_) => continue,
             other => panic!("expected the socket to accept a peer, got {:?}", other),
         }
     }
