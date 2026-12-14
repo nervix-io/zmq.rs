@@ -16,15 +16,15 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 /// The longest frame header of ZMTP 3.0: a flags byte and an 8-byte length.
-const MAX_FRAME_HEADER: usize = 9;
+pub(super) const MAX_FRAME_HEADER: usize = 9;
 /// The length of a ZMTP 3.0 frame header with a 1-byte length.
-const SHORT_FRAME_HEADER: usize = 2;
+pub(super) const SHORT_FRAME_HEADER: usize = 2;
 /// The longest body ZMTP 3.0 announces with a 1-byte length.
 const MAX_SHORT_BODY: usize = u8::MAX as usize;
 /// ZMTP 3.0's flag on every frame of a message but its last.
 const MORE: u8 = 0b0000_0001;
 /// ZMTP 3.0's flag on a frame whose length takes 8 bytes.
-const LONG: u8 = 0b0000_0010;
+pub(super) const LONG: u8 = 0b0000_0010;
 
 /// How many bytes of messages a connection holds, not yet written, before a send waits for
 /// them, unless [`crate::SocketOptions::send_high_water_mark`] sets it: the default of
