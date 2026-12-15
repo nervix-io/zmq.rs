@@ -189,6 +189,23 @@ pub(crate) async fn peer_connected(
     mut raw_socket: FramedIo,
     backend: Arc<dyn MultiPeerBackend>,
 ) -> ZmqResult<PeerIdentity> {
+    let handshake_timeout = backend.socket_options().handshake_timeout;
+    let handshake = peer_handshake(&mut raw_socket, backend.clone());
+    let peer_id = match handshake_timeout {
+        Some(duration) => match async_rt::task::timeout(duration, handshake).await {
+            Ok(result) => result?,
+            Err(_) => return Err(ZmqError::HandshakeTimeout(duration)),
+        },
+        None => handshake.await?,
+    };
+    backend.peer_connected(&peer_id, raw_socket).await;
+    Ok(peer_id)
+}
+
+pub(crate) async fn peer_handshake(
+    raw_socket: &mut FramedIo,
+    backend: Arc<dyn MultiPeerBackend>,
+) -> ZmqResult<PeerIdentity> {
     // Every frame the peer sends, from its handshake on, is held to the socket's limit.
     raw_socket
         .read_half
@@ -197,16 +214,14 @@ pub(crate) async fn peer_connected(
     raw_socket
         .write_half
         .set_send_high_water_mark(backend.socket_options().send_high_water_mark);
-    greet_exchange(&mut raw_socket).await?;
+    greet_exchange(raw_socket).await?;
     let mut props = None;
     if let Some(identity) = &backend.socket_options().peer_id {
         let mut connect_ops = HashMap::new();
         connect_ops.insert("Identity".to_string(), identity.clone().into());
         props = Some(connect_ops);
     }
-    let peer_id = ready_exchange(&mut raw_socket, backend.socket_type(), props).await?;
-    backend.peer_connected(&peer_id, raw_socket).await;
-    Ok(peer_id)
+    ready_exchange(raw_socket, backend.socket_type(), props).await
 }
 
 pub(crate) async fn connect_forever(endpoint: Endpoint) -> ZmqResult<(FramedIo, Endpoint)> {

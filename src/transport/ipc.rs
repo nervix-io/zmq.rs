@@ -5,7 +5,7 @@ use tokio::net::{UnixListener, UnixStream};
 use async_std::os::unix::net::{UnixListener, UnixStream};
 
 use super::{make_admitted_framed, make_framed};
-use super::{AcceptStopHandle, Admission, Admitted};
+use super::{AcceptStopHandle, Admission, Admitted, ACCEPT_ERROR_BACKOFF};
 use crate::async_rt;
 use crate::codec::FramedIo;
 use crate::endpoint::Endpoint;
@@ -57,6 +57,12 @@ where
                         Ok(accepted) => accepted,
                         Err(err) => {
                             async_rt::task::spawn(cback(Err(err.into())));
+                            let retry_delay = async_rt::task::sleep(ACCEPT_ERROR_BACKOFF).fuse();
+                            futures_util::pin_mut!(retry_delay);
+                            select! {
+                                _ = retry_delay => {},
+                                _ = stop_callback => break,
+                            }
                             continue;
                         }
                     };
