@@ -233,6 +233,11 @@ impl SocketOptions {
     /// socket, which never reads its peers' messages, watches every connection for its end. A
     /// REQ socket notices it when a request to that peer fails.
     ///
+    /// The watch of a PUSH socket skips the PING commands of ZMTP 3.1 heartbeats, which libzmq
+    /// sends once `ZMQ_HEARTBEAT_IVL` is set, and drops a peer that sends anything else once its
+    /// handshake is done. The socket does not answer a PING, so a peer whose heartbeat timeout
+    /// passes without a message from the socket closes the connection.
+    ///
     /// Connections the socket makes itself with [`Socket::connect`] do not count.
     ///
     /// Without this option the socket accepts any number of connections.

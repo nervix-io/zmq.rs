@@ -1,5 +1,5 @@
 use crate::async_rt;
-use crate::codec::{FramedIo, Message, ZmqFramedRead, ZmqFramedWrite};
+use crate::codec::{FramedIo, Message, PingSkipper, ZmqFramedRead, ZmqFramedWrite};
 use crate::fair_queue::QueueInner;
 use crate::util::PeerIdentity;
 use crate::{
@@ -7,11 +7,12 @@ use crate::{
 };
 
 use async_trait::async_trait;
+use asynchronous_codec::FramedReadParts;
 use crossbeam_queue::SegQueue;
 use dashmap::DashMap;
 use futures_channel::{mpsc, oneshot};
 use futures_util::lock::Mutex as AsyncMutex;
-use futures_util::{select, AsyncReadExt, FutureExt, SinkExt};
+use futures_util::{select, FutureExt, SinkExt};
 use parking_lot::Mutex;
 
 use std::sync::{Arc, Weak};
@@ -27,8 +28,8 @@ type SharedWriter = Arc<AsyncMutex<ZmqFramedWrite>>;
 
 pub(crate) struct GenericPeer {
     pub(crate) writer: SharedWriter,
-    /// Ends the task that watches a connection the socket never reads from, once the socket has
-    /// forgotten the peer by itself.
+    /// Ends the task that watches a connection the socket never reads messages from, once the
+    /// socket has forgotten the peer by itself.
     _close_watch: Option<oneshot::Sender<()>>,
 }
 
@@ -124,11 +125,11 @@ impl GenericSocketBackend {
     }
 }
 
-/// Waits until the peer of a connection the socket never reads from closes the connection, or
-/// sends anything once its handshake is done, which breaks the protocol of a socket that only
-/// sends. The socket then forgets the peer, so that the connection closes and frees its place
-/// under the socket's connection limit. Ends without doing so once the socket has forgotten the
-/// peer by itself.
+/// Watches a connection the socket never reads messages from until its peer closes it, the
+/// connection fails, or the peer sends anything but the PING commands of ZMTP 3.1 heartbeats once
+/// its handshake is done, which breaks the protocol of a socket that only sends. The socket then
+/// forgets the peer, so that the connection closes and frees its place under the socket's
+/// connection limit. Ends without doing so once the socket has forgotten the peer by itself.
 async fn watch_for_close(
     backend: Weak<GenericSocketBackend>,
     peer_id: PeerIdentity,
@@ -136,23 +137,27 @@ async fn watch_for_close(
     read_half: ZmqFramedRead,
     forgotten: oneshot::Receiver<()>,
 ) {
+    let FramedReadParts {
+        io: mut read_half,
+        buffer: sent_after_handshake,
+        ..
+    } = read_half.into_parts();
     // Bytes the peer sent right after its handshake were read along with it.
-    let sent_after_handshake = !read_half.read_buffer().is_empty();
-    let mut read_half = read_half.into_inner();
-    if !sent_after_handshake {
-        let mut probe = [0u8; 1];
-        let mut forgotten = forgotten.fuse();
-        select! {
-            _ = forgotten => return,
-            _ = read_half.read(&mut probe).fuse() => {}
+    let skipper = PingSkipper::after_handshake(&sent_after_handshake);
+    drop(sent_after_handshake);
+    let ended = match skipper {
+        Ok(skipper) => {
+            let mut forgotten = forgotten.fuse();
+            select! {
+                _ = forgotten => return,
+                ended = skipper.skip(&mut read_half).fuse() => ended,
+            }
         }
-    }
+        Err(ended) => ended,
+    };
     drop(read_half);
     if let Some(backend) = backend.upgrade() {
-        log::debug!(
-            "Peer {:?} closed its connection or sent data to a socket that only sends",
-            peer_id
-        );
+        log::debug!("Peer {:?} {}, so the socket forgets it", peer_id, ended);
         backend.forget_connection(&peer_id, &writer);
     }
 }
@@ -193,8 +198,8 @@ impl MultiPeerBackend for GenericSocketBackend {
                 inner.lock().insert(peer_id.clone(), recv_queue);
             }
             None => {
-                // Nothing reads this socket's peers, so a task watches each connection for its
-                // end.
+                // Nothing reads this socket's peers' messages, so a task watches each connection
+                // for its end.
                 let (close_watch, forgotten) = oneshot::channel();
                 let watched_writer = Arc::downgrade(&writer);
                 self.peers.insert(
