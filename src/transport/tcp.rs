@@ -5,7 +5,7 @@ use tokio::net::{TcpListener, TcpStream};
 use async_std::net::{TcpListener, TcpStream};
 
 use super::{make_admitted_framed, make_framed};
-use super::{AcceptStopHandle, Admission, Admitted, ACCEPT_ERROR_BACKOFF};
+use super::{AcceptStopHandle, Admission, Admitted};
 use crate::async_rt;
 use crate::codec::FramedIo;
 use crate::endpoint::{Endpoint, Host, Port};
@@ -46,12 +46,15 @@ where
                     let (raw_socket, remote_addr) = match incoming {
                         Ok(accepted) => accepted,
                         Err(err) => {
+                            let retry_delay = admission.retry_delay_after(&err);
                             async_rt::task::spawn(cback(Err(err.into())));
-                            let retry_delay = async_rt::task::sleep(ACCEPT_ERROR_BACKOFF).fuse();
-                            futures_util::pin_mut!(retry_delay);
-                            select! {
-                                _ = retry_delay => {},
-                                _ = stop_callback => break,
+                            if let Some(retry_delay) = retry_delay {
+                                let retry_delay = async_rt::task::sleep(retry_delay).fuse();
+                                futures_util::pin_mut!(retry_delay);
+                                select! {
+                                    _ = retry_delay => {},
+                                    _ = stop_callback => break,
+                                }
                             }
                             continue;
                         }
