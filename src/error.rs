@@ -7,6 +7,8 @@ use crate::ZmqMessage;
 use futures_channel::mpsc;
 use thiserror::Error;
 
+use std::time::Duration;
+
 pub type ZmqResult<T> = Result<T, ZmqError>;
 
 #[derive(Error, Debug)]
@@ -47,6 +49,8 @@ pub enum ZmqError {
     PeerIdentity,
     #[error("Unsupported ZMTP version")]
     UnsupportedVersion(ZmtpVersion),
+    #[error("Handshake timed out after {0:?}")]
+    HandshakeTimeout(Duration),
 }
 
 impl From<mpsc::TrySendError<Message>> for ZmqError {

@@ -53,6 +53,7 @@ use std::convert::TryFrom;
 use std::fmt::{Debug, Display};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 const COMPATIBILITY_MATRIX: [u8; 121] = [
     // PAIR, PUB, SUB, REQ, REP, DEALER, ROUTER, PULL, PUSH, XPUB, XSUB
@@ -173,8 +174,11 @@ pub enum SocketEvent {
     Disconnected(PeerIdentity),
 }
 
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub struct SocketOptions {
     pub(crate) peer_id: Option<PeerIdentity>,
+    pub(crate) handshake_timeout: Option<Duration>,
     pub(crate) max_message_size: Option<usize>,
     pub(crate) connection_limit: Option<Arc<ConnectionLimit>>,
     pub(crate) send_high_water_mark: usize,
@@ -184,6 +188,7 @@ impl Default for SocketOptions {
     fn default() -> Self {
         Self {
             peer_id: None,
+            handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
             max_message_size: None,
             connection_limit: None,
             send_high_water_mark: DEFAULT_SEND_HIGH_WATER_MARK,
@@ -257,6 +262,26 @@ impl SocketOptions {
     /// Without this option the mark is 128 KiB.
     pub fn send_high_water_mark(&mut self, bytes: usize) -> &mut Self {
         self.send_high_water_mark = bytes;
+        self
+    }
+
+    /// Sets the maximum time accepted peers may take to complete the ZMTP greeting and READY
+    /// exchange. The default is 30 seconds.
+    ///
+    /// The time counts from the moment the socket accepts a connection on one of its bound
+    /// endpoints. A peer that has not completed its handshake by then has its connection closed,
+    /// which frees its place under [`Self::max_connections`], and the socket reports
+    /// [`SocketEvent::AcceptFailed`] with [`ZmqError::HandshakeTimeout`] on its monitor.
+    /// Connections the socket makes itself with [`Socket::connect`] are not bounded by it.
+    pub fn handshake_timeout(&mut self, timeout: Duration) -> &mut Self {
+        self.handshake_timeout = Some(timeout);
+        self
+    }
+
+    /// Allows accepted peers to take an unlimited amount of time to complete
+    /// the ZMTP handshake.
+    pub fn no_handshake_timeout(&mut self) -> &mut Self {
+        self.handshake_timeout = None;
         self
     }
 }
@@ -397,10 +422,15 @@ pub trait Socket: Sized + Send {
         let endpoint = TryIntoEndpoint::try_into(endpoint)?;
 
         let result = match util::connect_forever(endpoint).await {
-            Ok((socket, endpoint)) => match util::peer_connected(socket, backend).await {
-                Ok(peer_id) => Ok((endpoint, peer_id)),
-                Err(e) => Err(e),
-            },
+            Ok((mut socket, endpoint)) => {
+                match util::peer_handshake(&mut socket, backend.clone()).await {
+                    Ok(peer_id) => {
+                        backend.peer_connected(&peer_id, socket).await;
+                        Ok((endpoint, peer_id))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             Err(e) => Err(e),
         };
         match result {

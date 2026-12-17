@@ -14,6 +14,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+
 macro_rules! do_if_enabled {
     ($feature:literal, $body:expr) => {{
         #[cfg(feature = $feature)]
