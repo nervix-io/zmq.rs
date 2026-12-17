@@ -176,9 +176,14 @@ pub enum SocketEvent {
 
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a bound endpoint waits after an accept fails for a reason of its own, unless
+/// [`SocketOptions::accept_retry_delay`] sets it: the back-off upstream's accept loops use.
+pub const DEFAULT_ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
+
 pub struct SocketOptions {
     pub(crate) peer_id: Option<PeerIdentity>,
     pub(crate) handshake_timeout: Option<Duration>,
+    pub(crate) accept_retry_delay: Duration,
     pub(crate) max_message_size: Option<usize>,
     pub(crate) connection_limit: Option<Arc<ConnectionLimit>>,
     pub(crate) send_high_water_mark: usize,
@@ -189,6 +194,7 @@ impl Default for SocketOptions {
         Self {
             peer_id: None,
             handshake_timeout: Some(DEFAULT_HANDSHAKE_TIMEOUT),
+            accept_retry_delay: DEFAULT_ACCEPT_RETRY_DELAY,
             max_message_size: None,
             connection_limit: None,
             send_high_water_mark: DEFAULT_SEND_HIGH_WATER_MARK,
@@ -284,6 +290,20 @@ impl SocketOptions {
         self.handshake_timeout = None;
         self
     }
+
+    /// Sets how long a bound endpoint waits before it accepts again after an accept failed for a
+    /// reason of its own, such as the process running out of file descriptors. The default is
+    /// [`DEFAULT_ACCEPT_RETRY_DELAY`], 1 second.
+    ///
+    /// An accept that failed because of the arriving connection alone (its peer aborted, reset or
+    /// refused it before the accept took it, or a signal interrupted the call) is retried at once:
+    /// it says nothing about the next connection, and waiting would only hold back the peers
+    /// behind it. Either way the socket reports [`SocketEvent::AcceptFailed`] on its monitor, and
+    /// an endpoint that is unbound while it waits stops at once.
+    pub fn accept_retry_delay(&mut self, delay: Duration) -> &mut Self {
+        self.accept_retry_delay = delay;
+        self
+    }
 }
 
 #[async_trait]
@@ -342,6 +362,14 @@ pub trait Socket: Sized + Send {
                     Ok((socket, endpoint)) => {
                         match util::peer_connected(socket, cloned_backend.clone()).await {
                             Ok(peer_id) => Ok((endpoint, peer_id)),
+                            Err(ZmqError::HandshakeTimeout(timeout)) => {
+                                log::debug!(
+                                    "Closed the connection of {}: its handshake did not complete within {:?}",
+                                    endpoint,
+                                    timeout
+                                );
+                                Err(ZmqError::HandshakeTimeout(timeout))
+                            }
                             Err(e) => Err(e),
                         }
                     }
@@ -365,6 +393,7 @@ pub trait Socket: Sized + Send {
         let refused_backend = self.backend();
         let admission = Admission {
             limit: self.backend().socket_options().connection_limit.clone(),
+            retry_delay: self.backend().socket_options().accept_retry_delay,
             refused: move |remote: Endpoint, max_connections: usize| {
                 log::debug!(
                     "Closed the connection of {} at once: the socket already holds its maximum of {} connections",

@@ -13,8 +13,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-
-const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+use std::time::Duration;
 
 macro_rules! do_if_enabled {
     ($feature:literal, $body:expr) => {{
@@ -57,12 +56,15 @@ pub(crate) async fn connect(endpoint: &Endpoint) -> ZmqResult<(FramedIo, Endpoin
 pub struct AcceptStopHandle(pub(crate) TaskHandle<()>);
 
 /// How a bound endpoint admits the connections it accepts: the socket's limit, if it has one,
-/// and what to do with a connection beyond it.
+/// what to do with a connection beyond it, and how long to wait after a failed accept.
 pub(crate) struct Admission<R> {
     pub(crate) limit: Option<Arc<ConnectionLimit>>,
     /// Told the remote endpoint of a connection that was closed at once because the socket
     /// already held its maximum, and that maximum.
     pub(crate) refused: R,
+    /// How long the endpoint waits after an accept fails for a reason that is not the arriving
+    /// connection's own, before it accepts again (see [`crate::SocketOptions::accept_retry_delay`]).
+    pub(crate) retry_delay: Duration,
 }
 
 /// What a bound endpoint does with a connection it has just accepted.
@@ -73,6 +75,31 @@ pub(crate) enum Admitted {
     /// The socket already holds its maximum: the connection is closed at once, before any byte
     /// is exchanged.
     Refused { max_connections: usize },
+}
+
+/// Whether an accept failed because of the arriving connection alone: its peer gave up or reset
+/// it before the accept took it, or a signal interrupted the call. Accepting again at once
+/// affects no other connection. Any other failure, such as the process running out of file
+/// descriptors, is the endpoint's own and would fail again at once.
+fn is_connection_accept_failure(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::Interrupted
+    )
+}
+
+impl<R> Admission<R> {
+    /// How long the endpoint waits after `error` failed an accept, before it accepts again:
+    /// not at all when the failure was the arriving connection's own, otherwise its retry delay.
+    pub(crate) fn retry_delay_after(&self, error: &io::Error) -> Option<Duration> {
+        if is_connection_accept_failure(error) {
+            return None;
+        }
+        Some(self.retry_delay)
+    }
 }
 
 impl<R> Admission<R>
@@ -341,4 +368,50 @@ where
     use futures_util::AsyncReadExt;
     let (read, write) = stream.split();
     FramedIo::new(Box::new(read), Box::new(write))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn admission(retry_delay: Duration) -> Admission<()> {
+        Admission {
+            limit: None,
+            refused: (),
+            retry_delay,
+        }
+    }
+
+    #[test]
+    fn a_failure_of_the_arriving_connection_is_retried_at_once() {
+        let admission = admission(Duration::from_millis(250));
+        for kind in [
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::Interrupted,
+        ] {
+            assert_eq!(admission.retry_delay_after(&io::Error::from(kind)), None);
+        }
+    }
+
+    #[test]
+    fn a_failure_of_the_endpoint_waits_its_retry_delay() {
+        let admission = admission(Duration::from_millis(250));
+        let failures = [
+            io::Error::from(io::ErrorKind::Other),
+            io::Error::from(io::ErrorKind::OutOfMemory),
+            io::Error::from(io::ErrorKind::PermissionDenied),
+            // EMFILE and ENFILE: the process or the system ran out of file descriptors.
+            io::Error::from_raw_os_error(24),
+            io::Error::from_raw_os_error(23),
+        ];
+        for failure in failures {
+            assert_eq!(
+                admission.retry_delay_after(&failure),
+                Some(Duration::from_millis(250)),
+                "{failure:?}"
+            );
+        }
+    }
 }
